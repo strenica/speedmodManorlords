@@ -24,6 +24,7 @@ local REPEAT_GUARD_MS = 300
 local LABEL_NAME = "SpeedControlLabel"
 local EXTRA_BUTTONS = { 16.0, 32.0, 64.0 }
 local BUTTON_CLASS = "/Game/UI/W_MaterialButton.W_MaterialButton_C"
+local EMPTY_TEXTURE = "/Game/UWG/ui_textures/emptyAlpha.emptyAlpha"
 local HALIGN_CENTER, VALIGN_CENTER = 2, 2
 local GAME_SPEEDS = { [1.0] = true, [4.0] = true, [8.0] = true } -- the game's own buttons
 local PAUSE_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_pause_K2Node_InputActionEvent_1"
@@ -108,6 +109,16 @@ local function findButton(row, speed)
     return nil
 end
 
+-- Without an icon of its own a button shows the material's default one, an arrow, behind the number.
+-- Each button has its own copy of the material, so this does not touch the game's buttons.
+local function clearIcon(button)
+    local texture = StaticFindObject(EMPTY_TEXTURE)
+    local material = button.Image:GetDynamicMaterial()
+    if texture:IsValid() and material:IsValid() then
+        material:SetTextureParameterValue(button.TextureParamName, texture)
+    end
+end
+
 local function createButton(clock, row, speed)
     local template = clock.Time3Button
     local widgets = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
@@ -137,6 +148,7 @@ local function createButton(clock, row, speed)
     end
     button:UpdateNamedSlot()
     buttonSpeeds[button:GetFullName()] = speed
+    clearIcon(button)
 end
 
 -- The game highlights its own buttons. This covers the speeds it has no button for: ours for
