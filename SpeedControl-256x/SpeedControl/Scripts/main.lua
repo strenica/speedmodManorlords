@@ -20,10 +20,17 @@
 -- The game's own speed up and slow down keys, whatever they are bound to, also go on past 8x:
 -- 1, 4, 8, 16 and so on up to 256, and back down the same way.
 
+-- Villagers act once per frame. When a frame covers too much game time they lose work while the
+-- calendar, food and fuel use go on, so above 8x the speed is held down to what they can follow.
+
 local UEHelpers = require("UEHelpers")
 
 local PRESETS = { 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0 }
 local REPEAT_GUARD_MS = 300
+local MAX_STEP = 1.6 -- most game seconds one frame may cover; 0 turns the automatic limit off
+local LIMIT_FROM = 8.0 -- the game's own speeds, up to this one, are never held down
+local LIMIT_EVERY = 10 -- frames between adjustments
+local LABEL_EVERY = 60 -- frames between label updates while the limit is active
 local LABEL_NAME = "SpeedControlLabel"
 local EXTRA_BUTTONS = { 16.0, 32.0, 64.0, 128.0, 256.0 }
 local KEY_STEPS = { 1.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0 } -- for the game's own speed keys
@@ -34,6 +41,7 @@ local GAME_SPEEDS = { [1.0] = true, [4.0] = true, [8.0] = true } -- the game's o
 local PAUSE_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_pause_K2Node_InputActionEvent_1"
 local SPEED_UP_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_fastSpeed_K2Node_InputActionEvent_4"
 local SLOW_DOWN_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_slowSpeed_K2Node_InputActionEvent_3"
+local TICK_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:ReceiveTick"
 local SPEED_CHANGED_EVENT = "/Game/UI/HUD/W_HUD_Timer.W_HUD_Timer_C:OnGameSpeedChanged_Event"
 
 local function log(fmt, ...)
@@ -104,7 +112,9 @@ local COPIED_PROPERTIES = {
     "bUseDynamicMaterials", "FillImageHAlign", "FillImageVAlign",
 }
 
-local lastSpeed = 1.0 -- last speed seen while time was running; engine.gameSpeed is 0 when paused
+local lastSpeed = 1.0 -- speed picked, as last seen while time was running; engine.gameSpeed is 0 when paused
+local heldSpeed = nil -- what the automatic limit made of it, if it is holding the speed down
+local shownLabel = nil -- the label on the clock, kept so the limit can update it without a search
 local lastPaused = false -- whether time was stopped at the last look
 local buttonSpeeds = {} -- full name of each button we made -> its speed
 
@@ -173,6 +183,11 @@ local function highlight(clock, row, speed)
     clock.SelectedSpeedButton = button
 end
 
+-- The label shows the speed time really runs at; the lit button shows the one that was picked.
+local function speedText()
+    return string.format("%gx", heldSpeed and math.floor(heldSpeed + 0.5) or lastSpeed)
+end
+
 -- Puts the label and the buttons on every live clock and makes them match the current speed.
 -- While paused the label keeps the speed the game will resume at. Returns true if a clock was
 -- found. A problem here is logged and never blocks the speed change itself.
@@ -183,7 +198,9 @@ local function updateClocks()
         if not engine then return end
         local paused = engine.gameSpeed <= 0
         lastPaused = paused
-        if not paused then lastSpeed = engine.gameSpeed end
+        if not paused and not (heldSpeed and math.abs(engine.gameSpeed - heldSpeed) < 0.01) then
+            lastSpeed, heldSpeed = engine.gameSpeed, nil
+        end
 
         for _, clock in ipairs(liveClocks()) do
             local month, template = clock.MonthText, clock.Time3Button
@@ -192,7 +209,8 @@ local function updateClocks()
             if dateRow and dateRow:IsValid() and buttonRow and buttonRow:IsValid() then
                 found = true
                 local label = findLabel(dateRow) or createLabel(clock, dateRow, month)
-                label:SetText(UEHelpers.GetKismetTextLibrary():Conv_StringToText(string.format("%gx", lastSpeed)))
+                shownLabel = label
+                label:SetText(UEHelpers.GetKismetTextLibrary():Conv_StringToText(speedText()))
                 for _, extra in ipairs(EXTRA_BUTTONS) do
                     if not findButton(buttonRow, extra) then createButton(clock, buttonRow, extra) end
                 end
@@ -234,6 +252,8 @@ local function applySpeed(target, label)
         return false
     end
 
+    lastSpeed, heldSpeed = target, nil
+
     -- Clear any pending speed interpolation first, otherwise a scheduled value can be
     -- applied after a pause and make the pause appear to do nothing.
     if engine.isGameSpeedScheduled ~= nil then
@@ -266,9 +286,7 @@ end
 -- Next preset above the current speed, so F3 carries on from whatever the clock's buttons set.
 local function speedUp()
     if isRepeat("F3") then return end
-    local engine = getEngineInstance()
-    local current = engine and engine.gameSpeed or 0
-    if current <= 0 then current = lastSpeed end
+    local current = lastSpeed
     local target = PRESETS[1]
     for _, preset in ipairs(PRESETS) do
         if preset > current + 0.001 then
@@ -305,6 +323,30 @@ local function onGameSpeedKey(up)
         target = target or KEY_STEPS[1]
     end
     applySpeed(target, string.format("%s key (%gx)", up and "speed up" or "slow down", target))
+end
+
+-- Runs every frame on the game thread. Lowers the speed when frames get long and raises it again,
+-- up to the picked speed, when they get shorter.
+local limitEngine, frames, frameTime = nil, 0, 0.0
+local function limitSpeed()
+    if MAX_STEP <= 0 or lastSpeed <= LIMIT_FROM or not limitEngine or not limitEngine:IsValid() then return end
+    local delta = limitEngine.Delta
+    if delta <= 0 then return end
+    frameTime = frameTime > 0 and frameTime * 0.9 + delta * 0.1 or delta
+    frames = frames + 1
+    if frames % LIMIT_EVERY ~= 0 then return end
+
+    local now = limitEngine.gameSpeed
+    if now <= 0 then return end -- paused
+    -- A speed that is neither the picked one nor ours was just set by the game; leave it.
+    if math.abs(now - lastSpeed) > 0.01 and not (heldSpeed and math.abs(now - heldSpeed) < 0.01) then return end
+    local target = math.max(LIMIT_FROM, math.min(lastSpeed, MAX_STEP / frameTime))
+    heldSpeed = target < lastSpeed and target or nil
+    limitEngine.gameSpeed = target
+    limitEngine.gameSpeedBeforePause = target
+    if frames % LABEL_EVERY == 0 and shownLabel and shownLabel:IsValid() then
+        shownLabel:SetText(UEHelpers.GetKismetTextLibrary():Conv_StringToText(speedText()))
+    end
 end
 
 local function bind(key, action)
@@ -345,6 +387,13 @@ local function hookClock()
             if not speed then return end -- one of the game's other buttons
             ExecuteInGameThread(function() applySpeed(speed, string.format("button (%gx)", speed)) end)
         end)
+        RegisterHook(TICK_EVENT, function()
+            local ok, err = pcall(limitSpeed)
+            if not ok then
+                MAX_STEP = 0
+                log("automatic limit switched off: %s", tostring(err))
+            end
+        end)
         RegisterHook(SPEED_UP_KEY_EVENT, function() onGameSpeedKey(true) end)
         RegisterHook(SLOW_DOWN_KEY_EVENT, function() onGameSpeedKey(false) end)
     end)
@@ -360,6 +409,7 @@ local function setUpClock(run, triesLeft)
         ExecuteInGameThread(function()
             if run ~= setupRun then return end -- a newer load took over
             if updateClocks() then
+                limitEngine, frames, frameTime = getEngineInstance(), 0, 0.0
                 hookClock()
                 log("clock ready")
             elseif triesLeft > 1 then
@@ -371,7 +421,7 @@ end
 
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
     setupRun = setupRun + 1
-    lastSpeed = 1.0
+    lastSpeed, heldSpeed, limitEngine, shownLabel = 1.0, nil, nil, nil
     lastPaused = false
     pausedHere = false
     setUpClock(setupRun, SETUP_TRIES)
