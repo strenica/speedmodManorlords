@@ -14,7 +14,8 @@
 --
 -- Key callbacks run on UE4SS's own thread, so everything goes through ExecuteInGameThread.
 --
--- Keys: F3 = next multiplier up (2, 4, 8, 16, 32, 64), F4 = reset to 1.0, F5 = log current
+-- Keys: F3 = next multiplier up (2, 4, 8, 16, 32, 64), F4 = reset to 1.0.
+-- F5 is left alone on purpose: it is the game's quicksave key.
 
 local UEHelpers = require("UEHelpers")
 
@@ -263,15 +264,6 @@ local function speedReset()
     applySpeed(1.0, "F4 (reset)")
 end
 
-local function speedShow()
-    local engine = getEngineInstance()
-    if not engine then
-        log("F5: no live session to read from")
-        return
-    end
-    log("F5: current gameSpeed = %gx", engine.gameSpeed)
-end
-
 local function bind(key, action)
     RegisterKeyBind(key, function() ExecuteInGameThread(action) end)
 end
@@ -341,6 +333,5 @@ end)
 
 bind(Key.F3, speedUp)
 bind(Key.F4, speedReset)
-bind(Key.F5, speedShow)
 
-log("loaded: F3 = faster, F4 = reset, F5 = log speed")
+log("loaded: F3 = faster, F4 = reset")
