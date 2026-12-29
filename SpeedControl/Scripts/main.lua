@@ -16,6 +16,8 @@
 --
 -- Keys: F3 = next multiplier up (2, 4, 8, 16, 32, 64), F4 = reset to 1.0.
 -- F5 is left alone on purpose: it is the game's quicksave key.
+-- The game's own speed up and slow down keys, whatever they are bound to, also go on past 8x:
+-- 1, 4, 8, 16 and so on up to 64, and back down the same way.
 
 local UEHelpers = require("UEHelpers")
 
@@ -23,11 +25,14 @@ local PRESETS = { 2.0, 4.0, 8.0, 16.0, 32.0, 64.0 }
 local REPEAT_GUARD_MS = 300
 local LABEL_NAME = "SpeedControlLabel"
 local EXTRA_BUTTONS = { 16.0, 32.0, 64.0 }
+local KEY_STEPS = { 1.0, 4.0, 8.0, 16.0, 32.0, 64.0 } -- for the game's own speed keys
 local BUTTON_CLASS = "/Game/UI/W_MaterialButton.W_MaterialButton_C"
 local EMPTY_TEXTURE = "/Game/UWG/ui_textures/emptyAlpha.emptyAlpha"
 local HALIGN_CENTER, VALIGN_CENTER = 2, 2
 local GAME_SPEEDS = { [1.0] = true, [4.0] = true, [8.0] = true } -- the game's own buttons
 local PAUSE_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_pause_K2Node_InputActionEvent_1"
+local SPEED_UP_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_fastSpeed_K2Node_InputActionEvent_4"
+local SLOW_DOWN_KEY_EVENT = "/Game/CPP_BP/MyPawnCPP_BP3.MyPawnCPP_BP3_C:InpActEvt_slowSpeed_K2Node_InputActionEvent_3"
 local SPEED_CHANGED_EVENT = "/Game/UI/HUD/W_HUD_Timer.W_HUD_Timer_C:OnGameSpeedChanged_Event"
 
 local function log(fmt, ...)
@@ -99,6 +104,7 @@ local COPIED_PROPERTIES = {
 }
 
 local lastSpeed = 1.0 -- last speed seen while time was running; engine.gameSpeed is 0 when paused
+local lastPaused = false -- whether time was stopped at the last look
 local buttonSpeeds = {} -- full name of each button we made -> its speed
 
 local function findButton(row, speed)
@@ -175,6 +181,7 @@ local function updateClocks()
         local engine = getEngineInstance()
         if not engine then return end
         local paused = engine.gameSpeed <= 0
+        lastPaused = paused
         if not paused then lastSpeed = engine.gameSpeed end
 
         for _, clock in ipairs(liveClocks()) do
@@ -276,6 +283,29 @@ local function speedReset()
     applySpeed(1.0, "F4 (reset)")
 end
 
+-- The game's own speed up and slow down keys only know the game's own speeds. This runs after the
+-- game's handling of the key, but lastSpeed still holds the speed from before the press, because
+-- updateClocks only runs on the next tick. Steps the game can do itself, and presses while
+-- paused, are left to the game.
+local function onGameSpeedKey(up)
+    if lastPaused then return end
+    local from, target = lastSpeed, nil
+    if up then
+        if from == 1.0 or from == 4.0 then return end
+        for _, step in ipairs(KEY_STEPS) do
+            if step > from + 0.001 then target = step break end
+        end
+        target = target or KEY_STEPS[#KEY_STEPS]
+    else
+        if GAME_SPEEDS[from] then return end
+        for _, step in ipairs(KEY_STEPS) do
+            if step < from - 0.001 then target = step end
+        end
+        target = target or KEY_STEPS[1]
+    end
+    applySpeed(target, string.format("%s key (%gx)", up and "speed up" or "slow down", target))
+end
+
 local function bind(key, action)
     RegisterKeyBind(key, function() ExecuteInGameThread(action) end)
 end
@@ -314,6 +344,8 @@ local function hookClock()
             if not speed then return end -- one of the game's other buttons
             ExecuteInGameThread(function() applySpeed(speed, string.format("button (%gx)", speed)) end)
         end)
+        RegisterHook(SPEED_UP_KEY_EVENT, function() onGameSpeedKey(true) end)
+        RegisterHook(SLOW_DOWN_KEY_EVENT, function() onGameSpeedKey(false) end)
     end)
     if not ok then log("could not hook the clock: %s", tostring(err)) end
 end
@@ -339,6 +371,7 @@ end
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
     setupRun = setupRun + 1
     lastSpeed = 1.0
+    lastPaused = false
     pausedHere = false
     setUpClock(setupRun, SETUP_TRIES)
 end)
